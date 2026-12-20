@@ -1,6 +1,11 @@
 import type { ContextWarRequest, DocCategory, InputDocument } from "../../../shared/types.js";
 import { callGroqJson } from "./groqClient.js";
-import { ExtractionOutputSchema, type ExtractedDoc, type ExtractionOutput } from "./types.js";
+import {
+  ExtractionOutputSchema,
+  type ExtractedDoc,
+  type ExtractionOutput,
+  type PrimitiveValue,
+} from "./types.js";
 
 const ATTRIBUTE_ALIASES: Record<string, string> = {
   min_cgpa: "cgpa",
@@ -40,8 +45,32 @@ const ATTRIBUTE_ALIASES: Record<string, string> = {
   attendance: "attendance_percentage",
 };
 
+const BRANCH_ALIASES: Record<string, string> = {
+  cs: "CSE",
+  cse: "CSE",
+  "computer science": "CSE",
+  "computer science and engineering": "CSE",
+  "computer science & engineering": "CSE",
+  it: "IT",
+  "information technology": "IT",
+  ece: "ECE",
+  "electronics and communication": "ECE",
+  "electronics and communication engineering": "ECE",
+  eee: "EEE",
+  "electrical and electronics": "EEE",
+  mech: "MECH",
+  mechanical: "MECH",
+  "mechanical engineering": "MECH",
+  civil: "CIVIL",
+  "civil engineering": "CIVIL",
+  aids: "AIDS",
+  aiml: "AIML",
+};
+
 const EXPLICIT_UNKNOWN_REGEX =
   /\b(pending|missing|unavailable|not\s+yet|awaiting|unverified|withheld|not\s+published|not\s+available|no\s+record|tbd|n\/a)\b/i;
+
+const ROLL_ID_REGEX = /\b\d{2}[A-Z]{2,4}\d{2,6}\b/g;
 
 export function normalizeAttribute(raw: string): string {
   const cleaned = raw
@@ -96,6 +125,20 @@ export function normalizeAttribute(raw: string): string {
   return cleaned;
 }
 
+function normalizeBranchValue(val: PrimitiveValue): PrimitiveValue {
+  if (typeof val === "string") {
+    const key = val.trim().toLowerCase();
+    return BRANCH_ALIASES[key] ?? val.trim().toUpperCase();
+  }
+  if (Array.isArray(val)) {
+    return val.map((item) => {
+      const key = String(item).trim().toLowerCase();
+      return BRANCH_ALIASES[key] ?? String(item).trim().toUpperCase();
+    });
+  }
+  return val;
+}
+
 function inferCategoryFromRawText(
   rawDoc: InputDocument,
   role: "policy" | "fact" | "waiver"
@@ -123,6 +166,68 @@ function inferCategoryFromRawText(
   return "official_record";
 }
 
+/**
+ * Deterministic identity guard: catches same-first-name or different-roll-number distractors
+ * (e.g., "Asha Menon (21EC088)" when question asks about "Asha Verma (21CS014)").
+ */
+function isDifferentStudentDoc(
+  question: string,
+  targetStudent: string,
+  rawText: string
+): boolean {
+  const targetContext = `${question} ${targetStudent}`;
+  const targetRolls = Array.from(
+    new Set((targetContext.toUpperCase().match(ROLL_ID_REGEX) ?? []))
+  );
+  const docRolls = Array.from(
+    new Set((rawText.toUpperCase().match(ROLL_ID_REGEX) ?? []))
+  );
+
+  // If question specifies a roll number and doc has a different roll number (without the target's)
+  if (
+    targetRolls.length > 0 &&
+    docRolls.length > 0 &&
+    !targetRolls.some((r) => docRolls.includes(r))
+  ) {
+    return true;
+  }
+
+  // If targetStudent has first + last name (e.g. "Asha Verma"), reject docs mentioning "Asha <OtherSurname>" without "Verma"
+  const cleanName = targetStudent.replace(/\(.*?\)/g, "").trim();
+  const parts = cleanName.split(/\s+/).filter((p) => /^[A-Za-z]+$/.test(p));
+  if (parts.length >= 2) {
+    const first = parts[0];
+    const last = parts[parts.length - 1];
+    const hasLast = new RegExp(`\\b${last}\\b`, "i").test(rawText);
+    if (!hasLast) {
+      const sameFirstPattern = new RegExp(`\\b${first}\\s+([A-Z][a-z]{2,})\\b`, "g");
+      const nonSurnames = new Set([
+        "Has",
+        "Had",
+        "Holds",
+        "Currently",
+        "Completed",
+        "Cleared",
+        "Submitted",
+        "Received",
+        "Roll",
+        "Branch",
+        "Department",
+        "Student",
+        "Candidate",
+      ]);
+      for (const m of rawText.matchAll(sameFirstPattern)) {
+        const nextWord = m[1];
+        if (nextWord.toLowerCase() !== last.toLowerCase() && !nonSurnames.has(nextWord)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
 const SYSTEM_PROMPT = `You are a precision information-extraction engine for a campus placement office.
 Read the question and up to 30 short documents. Return strict JSON with ONLY relevant documents, policy rules, student facts, and official waivers.
 Do NOT decide final eligibility. Extract EVERY requirement clause and EVERY student fact completely.
@@ -144,7 +249,7 @@ CATEGORIES:
 - "informal_message": WhatsApp, Slack, rumor, peer message, or unverified student self-claim.
 
 CRITICAL RULES:
-- Identity disambiguation: Match full name, roll number, and branch. Ignore different students sharing a first name (set appliesToTarget: false or omit them).
+- Identity disambiguation: If the question gives only a first name (e.g. "Asha") and only one student in the packet has that first name ("Asha Verma"), they ARE the target student (appliesToTarget: true). Exclude another student ONLY if their surname or roll number actively conflicts.
 - Partial vs whole supersession:
   * Put IDs in document "supersedesWholeDoc" ONLY if the ENTIRE earlier doc is replaced (e.g., final replaces draft).
   * If a correction updates ONLY ONE field (e.g., revises CGPA in D11 while D11 also holds backlogs), leave "supersedesWholeDoc": [] and put ["D11"] in "supersedesDocIds" on that specific studentFact or policyRule.
@@ -223,8 +328,16 @@ ${formattedDocs}`;
   const docById = new Map<string, ExtractedDoc>();
   for (const d of parsed.documents) {
     if (!rawDocMap.has(d.id)) continue;
+    const rawDoc = rawDocMap.get(d.id)!;
+    const wrongStudent =
+      (d.category === "official_record" ||
+        d.category === "official_correction" ||
+        d.category === "official_waiver") &&
+      isDifferentStudentDoc(req.question, parsed.targetStudent, rawDoc.text);
+
     docById.set(d.id, {
       ...d,
+      appliesToTarget: wrongStudent ? false : d.appliesToTarget,
       supersedesWholeDoc: d.supersedesWholeDoc.filter(
         (id) => rawDocMap.has(id) && id !== d.id
       ),
@@ -233,44 +346,62 @@ ${formattedDocs}`;
 
   const policyRules = parsed.policyRules
     .filter((r) => rawDocMap.has(r.docId))
-    .map((r) => ({
-      ...r,
-      attribute: normalizeAttribute(r.attribute),
-      supersedesDocIds: r.supersedesDocIds.filter(
-        (id) => rawDocMap.has(id) && id !== r.docId
-      ),
-      condition: r.condition
-        ? {
-            ...r.condition,
-            attribute: normalizeAttribute(r.condition.attribute),
-          }
-        : null,
-    }));
+    .map((r) => {
+      const attribute = normalizeAttribute(r.attribute);
+      return {
+        ...r,
+        attribute,
+        value: attribute === "branch" ? normalizeBranchValue(r.value) : r.value,
+        supersedesDocIds: r.supersedesDocIds.filter(
+          (id) => rawDocMap.has(id) && id !== r.docId
+        ),
+        condition: r.condition
+          ? {
+              ...r.condition,
+              attribute: normalizeAttribute(r.condition.attribute),
+              value:
+                normalizeAttribute(r.condition.attribute) === "branch"
+                  ? normalizeBranchValue(r.condition.value)
+                  : r.condition.value,
+            }
+          : null,
+      };
+    });
 
-  // Drop hallucinated isExplicitlyUnknown tags when the document text doesn't actually state missing/pending status
   const studentFacts = parsed.studentFacts
     .filter((f) => rawDocMap.has(f.docId))
     .filter((f) => {
-      if (!f.isExplicitlyUnknown && f.value !== null) return true;
       const rawText = rawDocMap.get(f.docId)?.text ?? "";
+      if (isDifferentStudentDoc(req.question, parsed!.targetStudent, rawText)) {
+        return false;
+      }
+      if (!f.isExplicitlyUnknown && f.value !== null) return true;
       return EXPLICIT_UNKNOWN_REGEX.test(rawText);
     })
-    .map((f) => ({
-      ...f,
-      attribute: normalizeAttribute(f.attribute),
-      supersedesDocIds: f.supersedesDocIds.filter(
-        (id) => rawDocMap.has(id) && id !== f.docId
-      ),
-    }));
+    .map((f) => {
+      const attribute = normalizeAttribute(f.attribute);
+      return {
+        ...f,
+        attribute,
+        value: attribute === "branch" ? normalizeBranchValue(f.value) : f.value,
+        supersedesDocIds: f.supersedesDocIds.filter(
+          (id) => rawDocMap.has(id) && id !== f.docId
+        ),
+      };
+    });
 
   const waivers = parsed.waivers
     .filter((w) => rawDocMap.has(w.docId))
+    .filter((w) => {
+      const rawText = rawDocMap.get(w.docId)?.text ?? "";
+      return !isDifferentStudentDoc(req.question, parsed!.targetStudent, rawText);
+    })
     .map((w) => ({
       ...w,
       attribute: normalizeAttribute(w.attribute),
     }));
 
-  // Auto-hydrate any doc referenced in policyRules / studentFacts / waivers that the LLM forgot to include in `documents`
+  // Auto-hydrate any doc referenced in policyRules / studentFacts / waivers
   for (const r of policyRules) {
     const rawDoc = rawDocMap.get(r.docId)!;
     const existing = docById.get(r.docId);
@@ -313,6 +444,38 @@ ${formattedDocs}`;
         supersedesWholeDoc: [],
         summary: rawDoc.text.slice(0, 120),
       });
+    }
+  }
+
+  // Deterministic backfill: if a target official record explicitly states "Branch: CSE" or "Department: IT"
+  // (often inside parentheses) and the LLM forgot to emit a branch studentFact for that doc, recover it.
+  const hasBranchFact = studentFacts.some(
+    (f) => f.appliesToTarget && f.attribute === "branch"
+  );
+  if (!hasBranchFact) {
+    for (const doc of docById.values()) {
+      if (
+        !doc.appliesToTarget ||
+        (doc.category !== "official_record" && doc.category !== "official_correction")
+      ) {
+        continue;
+      }
+      const rawText = rawDocMap.get(doc.id)?.text ?? "";
+      const branchMatch = rawText.match(
+        /\b(?:branch|department|dept)\s*[:\-]\s*([A-Za-z& ]{2,35}?)(?:[),.;]|$)/i
+      );
+      if (branchMatch) {
+        const normalized = normalizeBranchValue(branchMatch[1]);
+        studentFacts.push({
+          docId: doc.id,
+          attribute: "branch",
+          value: normalized,
+          isExplicitlyUnknown: false,
+          supersedesDocIds: [],
+          appliesToTarget: true,
+          description: `Extracted branch ${String(normalized)} from ${doc.id}`,
+        });
+      }
     }
   }
 
